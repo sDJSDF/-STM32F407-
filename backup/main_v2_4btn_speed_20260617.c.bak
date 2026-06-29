@@ -1,0 +1,275 @@
+/*
+ * Fan Control - 4-Button Speed Controller
+ * Board: STM32F407-RT-SPARK
+ * RT-Thread version
+ *
+ * Button mapping (wire external buttons to these GPIOs with pull-up):
+ *   DOWN  -> PC4   Fan OFF
+ *   UP    -> PC5   Low speed
+ *   LEFT  -> PE2   Medium speed
+ *   RIGHT -> PE3   High speed
+ *
+ * Motor driver interface (L298N / TB6612 / L9110S compatible):
+ *   PB10 = FAN_PWM (software PWM output)
+ *   PB11 = IN1     (direction, fixed HIGH)
+ *   PD11 = IN2     (direction, fixed LOW)
+ *   PD12 = ENA     (enable output)
+ *   PF12 = LED_R   (onboard red LED indicator)
+ */
+
+#include <rtthread.h>
+#include <rtdevice.h>
+#include <board.h>
+
+/* ================================================================
+ * Pin Definitions
+ * ================================================================ */
+#define PIN_LED_R       GET_PIN(F, 12)   /* Onboard red LED (active low)   */
+#define PIN_FAN_PWM     GET_PIN(B, 10)   /* Fan PWM output                 */
+#define PIN_IN1         GET_PIN(B, 11)   /* Motor driver IN1 (direction)   */
+#define PIN_IN2         GET_PIN(D, 11)   /* Motor driver IN2 (direction)   */
+#define PIN_ENA         GET_PIN(D, 12)   /* Motor driver enable            */
+
+/* Buttons (active low, internal pull-up enabled) */
+#define PIN_KEY_DOWN    GET_PIN(C, 4)    /* DOWN  - turn fan OFF           */
+#define PIN_KEY_UP      GET_PIN(C, 5)    /* UP    - low speed              */
+#define PIN_KEY_LEFT    GET_PIN(E, 2)    /* LEFT  - medium speed           */
+#define PIN_KEY_RIGHT   GET_PIN(E, 3)    /* RIGHT - maximum speed          */
+
+/* ================================================================
+ * Speed Levels & PWM Parameters
+ * ================================================================
+ * PWM frequency: 100 Hz (period = 10 ms = 10 system ticks at 1000 Hz)
+ * Each level maps to ON ticks out of a 10-tick cycle.
+ */
+#define SPEED_OFF       0
+#define SPEED_LOW       1
+#define SPEED_MEDIUM    2
+#define SPEED_HIGH      3
+
+#define PWM_TICKS_TOTAL  10              /* 10 ticks = 10 ms = 100 Hz      */
+#define PWM_ON_OFF        0              /* OFF:   0% duty                 */
+#define PWM_ON_LOW        3              /* LOW:  30% duty (3 ms on)       */
+#define PWM_ON_MEDIUM     7              /* MED:  70% duty (7 ms on)       */
+#define PWM_ON_HIGH      10              /* HIGH: 100% duty (always on)    */
+
+/* ================================================================
+ * Debounce & Scan Timing
+ * ================================================================ */
+#define DEBOUNCE_MS      30
+#define SCAN_INTERVAL_MS 20
+
+/* ================================================================
+ * Shared State (read by PWM thread, written by key-scan thread)
+ * ================================================================ */
+static volatile int g_speed_level = SPEED_OFF;
+static volatile int g_pwm_on_ticks = PWM_ON_OFF;
+
+/* ================================================================
+ * PWM duty lookup
+ * ================================================================ */
+static const int duty_table[] = {
+    PWM_ON_OFF,     /* SPEED_OFF    */
+    PWM_ON_LOW,     /* SPEED_LOW    */
+    PWM_ON_MEDIUM,  /* SPEED_MEDIUM */
+    PWM_ON_HIGH,    /* SPEED_HIGH   */
+};
+
+static const char *speed_names[] = {
+    "OFF", "LOW", "MEDIUM", "HIGH"
+};
+
+/* ================================================================
+ * Key Scan Thread
+ *
+ * Polls four buttons with software debounce.
+ * On a confirmed press, updates the shared speed level and
+ * waits for button release before scanning again.
+ * ================================================================ */
+static void key_scan_entry(void *parameter)
+{
+    int last_down  = PIN_HIGH;
+    int last_up    = PIN_HIGH;
+    int last_left  = PIN_HIGH;
+    int last_right = PIN_HIGH;
+
+    while (1)
+    {
+        int cur_down  = rt_pin_read(PIN_KEY_DOWN);
+        int cur_up    = rt_pin_read(PIN_KEY_UP);
+        int cur_left  = rt_pin_read(PIN_KEY_LEFT);
+        int cur_right = rt_pin_read(PIN_KEY_RIGHT);
+
+        /* ---- DOWN: turn fan OFF ---- */
+        if (cur_down == PIN_LOW && last_down == PIN_HIGH)
+        {
+            rt_thread_mdelay(DEBOUNCE_MS);
+            if (rt_pin_read(PIN_KEY_DOWN) == PIN_LOW)
+            {
+                g_speed_level = SPEED_OFF;
+                g_pwm_on_ticks = duty_table[SPEED_OFF];
+                rt_kprintf("[Fan] -> OFF (0%%)\n");
+                while (rt_pin_read(PIN_KEY_DOWN) == PIN_LOW)
+                    rt_thread_mdelay(10);
+            }
+        }
+        last_down = cur_down;
+
+        /* ---- UP: low speed ---- */
+        if (cur_up == PIN_LOW && last_up == PIN_HIGH)
+        {
+            rt_thread_mdelay(DEBOUNCE_MS);
+            if (rt_pin_read(PIN_KEY_UP) == PIN_LOW)
+            {
+                g_speed_level = SPEED_LOW;
+                g_pwm_on_ticks = duty_table[SPEED_LOW];
+                rt_kprintf("[Fan] -> LOW (30%%)\n");
+                while (rt_pin_read(PIN_KEY_UP) == PIN_LOW)
+                    rt_thread_mdelay(10);
+            }
+        }
+        last_up = cur_up;
+
+        /* ---- LEFT: medium speed ---- */
+        if (cur_left == PIN_LOW && last_left == PIN_HIGH)
+        {
+            rt_thread_mdelay(DEBOUNCE_MS);
+            if (rt_pin_read(PIN_KEY_LEFT) == PIN_LOW)
+            {
+                g_speed_level = SPEED_MEDIUM;
+                g_pwm_on_ticks = duty_table[SPEED_MEDIUM];
+                rt_kprintf("[Fan] -> MEDIUM (70%%)\n");
+                while (rt_pin_read(PIN_KEY_LEFT) == PIN_LOW)
+                    rt_thread_mdelay(10);
+            }
+        }
+        last_left = cur_left;
+
+        /* ---- RIGHT: maximum speed ---- */
+        if (cur_right == PIN_LOW && last_right == PIN_HIGH)
+        {
+            rt_thread_mdelay(DEBOUNCE_MS);
+            if (rt_pin_read(PIN_KEY_RIGHT) == PIN_LOW)
+            {
+                g_speed_level = SPEED_HIGH;
+                g_pwm_on_ticks = duty_table[SPEED_HIGH];
+                rt_kprintf("[Fan] -> HIGH (100%%)\n");
+                while (rt_pin_read(PIN_KEY_RIGHT) == PIN_LOW)
+                    rt_thread_mdelay(10);
+            }
+        }
+        last_right = cur_right;
+
+        rt_thread_mdelay(SCAN_INTERVAL_MS);
+    }
+}
+
+/* ================================================================
+ * PWM Output Thread
+ *
+ * Generates a software PWM signal on PIN_FAN_PWM (and PIN_ENA)
+ * based on the shared g_pwm_on_ticks value.
+ *
+ * Each cycle = PWM_TICKS_TOTAL ticks (10 ms = 100 Hz).
+ * Uses rt_thread_mdelay() to yield the CPU so other threads can run.
+ * ================================================================ */
+static void pwm_output_entry(void *parameter)
+{
+    while (1)
+    {
+        int on_ticks  = g_pwm_on_ticks;
+        int off_ticks = PWM_TICKS_TOTAL - on_ticks;
+
+        /* ---- ON phase ---- */
+        if (on_ticks > 0)
+        {
+            rt_pin_write(PIN_FAN_PWM, PIN_HIGH);
+            rt_pin_write(PIN_ENA,     PIN_HIGH);
+            rt_pin_write(PIN_LED_R,   PIN_LOW);   /* LED on (active low) */
+
+            if (on_ticks == PWM_TICKS_TOTAL)
+            {
+                /* 100% duty — keep on, re-check every 100 ms for speed change */
+                rt_thread_mdelay(100);
+                continue;
+            }
+
+            rt_thread_mdelay(on_ticks);
+        }
+
+        /* ---- OFF phase ---- */
+        if (off_ticks > 0)
+        {
+            rt_pin_write(PIN_FAN_PWM, PIN_LOW);
+            rt_pin_write(PIN_ENA,     PIN_LOW);
+            rt_pin_write(PIN_LED_R,   PIN_HIGH);   /* LED off */
+
+            rt_thread_mdelay(off_ticks);
+        }
+    }
+}
+
+/* ================================================================
+ * Main
+ * ================================================================ */
+int main(void)
+{
+    rt_thread_t tid;
+
+    /* ---- GPIO init ---- */
+    rt_pin_mode(PIN_LED_R,   PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_FAN_PWM, PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_IN1,     PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_IN2,     PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_ENA,     PIN_MODE_OUTPUT);
+
+    rt_pin_mode(PIN_KEY_DOWN,  PIN_MODE_INPUT_PULLUP);
+    rt_pin_mode(PIN_KEY_UP,    PIN_MODE_INPUT_PULLUP);
+    rt_pin_mode(PIN_KEY_LEFT,  PIN_MODE_INPUT_PULLUP);
+    rt_pin_mode(PIN_KEY_RIGHT, PIN_MODE_INPUT_PULLUP);
+
+    /* ---- Motor direction (fixed forward) ---- */
+    rt_pin_write(PIN_IN1, PIN_HIGH);
+    rt_pin_write(PIN_IN2, PIN_LOW);
+
+    /* ---- All outputs off initially ---- */
+    rt_pin_write(PIN_LED_R,   PIN_HIGH);
+    rt_pin_write(PIN_ENA,     PIN_LOW);
+    rt_pin_write(PIN_FAN_PWM, PIN_LOW);
+
+    /* ---- Create PWM output thread (priority 10 — lower number = higher priority) ---- */
+    tid = rt_thread_create("pwm_out",
+                           pwm_output_entry,
+                           RT_NULL,
+                           1024,   /* stack size */
+                           10,     /* priority */
+                           10);    /* time slice ticks */
+    if (tid != RT_NULL)
+    {
+        rt_thread_startup(tid);
+    }
+
+    /* ---- Create key scan thread (priority 15 — runs when pwm_out yields) ---- */
+    tid = rt_thread_create("key_scan",
+                           key_scan_entry,
+                           RT_NULL,
+                           1024,
+                           15,
+                           10);
+    if (tid != RT_NULL)
+    {
+        rt_thread_startup(tid);
+    }
+
+    rt_kprintf("\n");
+    rt_kprintf("========================================\n");
+    rt_kprintf("  Fan Control — 4-Button Speed Select  \n");
+    rt_kprintf("========================================\n");
+    rt_kprintf("  DOWN  (PC4) : OFF   ( 0%% duty)\n");
+    rt_kprintf("  UP    (PC5) : LOW   (30%% duty)\n");
+    rt_kprintf("  LEFT  (PE2) : MED   (70%% duty)\n");
+    rt_kprintf("  RIGHT (PE3) : HIGH  (100%% duty)\n");
+    rt_kprintf("========================================\n\n");
+
+    return 0;
+}

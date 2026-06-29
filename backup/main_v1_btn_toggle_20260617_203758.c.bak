@@ -1,0 +1,72 @@
+#include <rtthread.h>
+#include <rtdevice.h>
+#include <board.h>
+
+#define PIN_LED_R     GET_PIN(F, 12)
+#define PIN_FAN_PWM   GET_PIN(B, 10)
+#define PIN_IN1       GET_PIN(B, 11)
+#define PIN_IN2       GET_PIN(D, 11)
+#define PIN_ENA       GET_PIN(D, 12)
+#define PIN_KEY0      GET_PIN(C, 0)
+
+static void short_delay(void)
+{
+    volatile unsigned int i;
+    for (i = 0; i < 500000; i++) { }
+}
+
+int main(void)
+{
+    int fan_on = 0;   /* 0 = off, 1 = on */
+
+    /* Init GPIO */
+    rt_pin_mode(PIN_LED_R, PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_FAN_PWM, PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_IN1, PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_IN2, PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_ENA, PIN_MODE_OUTPUT);
+    rt_pin_mode(PIN_KEY0, PIN_MODE_INPUT_PULLUP);
+
+    /* Direction */
+    rt_pin_write(PIN_IN1, PIN_HIGH);
+    rt_pin_write(PIN_IN2, PIN_LOW);
+
+    /* All off */
+    rt_pin_write(PIN_LED_R, PIN_HIGH);
+    rt_pin_write(PIN_ENA, PIN_LOW);
+    rt_pin_write(PIN_FAN_PWM, PIN_LOW);
+
+    while (1)
+    {
+        if (rt_pin_read(PIN_KEY0) == PIN_LOW)
+        {
+            /* Debounce */
+            short_delay();
+
+            if (rt_pin_read(PIN_KEY0) == PIN_LOW)
+            {
+                /* Toggle */
+                fan_on = !fan_on;
+
+                if (fan_on)
+                {
+                    rt_pin_write(PIN_ENA, PIN_HIGH);
+                    rt_pin_write(PIN_FAN_PWM, PIN_HIGH);
+                    rt_pin_write(PIN_LED_R, PIN_LOW);
+                }
+                else
+                {
+                    rt_pin_write(PIN_ENA, PIN_LOW);
+                    rt_pin_write(PIN_FAN_PWM, PIN_LOW);
+                    rt_pin_write(PIN_LED_R, PIN_HIGH);
+                }
+
+                /* Wait for button release */
+                while (rt_pin_read(PIN_KEY0) == PIN_LOW) { }
+                short_delay();
+            }
+        }
+    }
+
+    return 0;
+}
